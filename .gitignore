@@ -1,0 +1,20 @@
+# сборка (CMake / VS)
+build/
+out/
+CMakeCache.txt
+CMakeUserPresets.json
+
+# артефакты компиляции MSVC
+*.obj
+*.pdb
+*.ilk
+
+# файлы IDE
+.vs/
+.vscode/
+.idea/
+*.user
+
+# прочее
+*.zip
+results.csv
