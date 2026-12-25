@@ -10,6 +10,7 @@ add_library(tmc_core STATIC
     src/core/packet.cpp
     src/core/slip.cpp
     src/core/stats.cpp
+    src/core/csv_writer.cpp
     src/pipeline.cpp
     src/cli.cpp
 )

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace tmc {
 namespace {
@@ -60,6 +61,10 @@ bool parse_args(int argc, char** argv, Options& opts) {
             const char* v = need_value("путь к CSV");
             if (!v) return false;
             opts.output = v;
+            if (std::filesystem::path(opts.output).empty()) {
+                std::fprintf(stderr, "tmc: пустой путь --output\n");
+                return false;
+            }
         } else if (std::strcmp(a, "--duration") == 0) {
             const char* v = need_value("секунды");
             if (!v) return false;

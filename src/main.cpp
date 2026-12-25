@@ -1,5 +1,6 @@
 #include "cli.h"
 #include "pipeline.h"
+#include "tmc/csv_writer.h"
 #include "tmc/serial_receiver.h"
 #include "tmc/udp_receiver.h"
 
@@ -11,6 +12,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 namespace {
@@ -37,6 +41,17 @@ void handle_packet(tmc::Pipeline& pipe, const std::uint8_t* data, std::size_t le
         return;
     pipe.process(pkt);
 }
+
+// Момент завершения прогона для CSV и консоли — из одних и тех же часов.
+std::string now_iso() {
+    const std::time_t t = std::chrono::system_clock::to_time_t(
+        std::chrono::system_clock::now());
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm);
+    return buf;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -47,6 +62,28 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         print_usage(argv[0]);
         return 1;
+    }
+
+    // --- CSV-экспорт (v0.3): по желанию, ключ --output DIR ---
+    // run_id один на прогон; тройка файлов packets/summary/meta появится
+    // по мере развития, сейчас пишем summary — то же, что консольная сводка.
+    const std::string run_id = make_run_id();
+    CsvWriter csv;
+    if (!opts.output.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(opts.output, ec);
+        if (ec) {
+            std::fprintf(stderr, "tmc: не удалось создать директорию %s (%s)\n",
+                         opts.output.c_str(), ec.message().c_str());
+            return 2;
+        }
+        const std::string path = opts.output + "\\" + run_id + "_summary.csv";
+        if (!csv.open(path)) {
+            std::fprintf(stderr, "tmc: не удалось открыть %s\n", path.c_str());
+            return 2;
+        }
+        csv.header({"run_id", "finished_at", "node_id",
+                    "recv", "lost", "loss_pct", "dups", "slip_frame_err"});
     }
 
     // --- Канал 1: UDP, логи синхронизации (1 Гц) ---
@@ -93,6 +130,9 @@ int main(int argc, char** argv) {
     } else {
         std::fprintf(stderr, "tmc: слушаю UDP-порт %u (Ctrl+C — остановить)\n", opts.port);
     }
+    if (!opts.output.empty())
+        std::fprintf(stderr, "tmc: CSV пишу в %s (прогон %s)\n",
+                     opts.output.c_str(), run_id.c_str());
     if (opts.duration_sec > 0)
         std::fprintf(stderr, "tmc: окно измерения %d с — сводка напечатается автоматически\n",
                      opts.duration_sec);
@@ -142,22 +182,40 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "tmc: окно измерения (%d с) истекло\n", opts.duration_sec);
 
     const std::uint64_t frame_err = ser.framing_errors();
+    const std::string finished_at = now_iso();
 
     std::printf("\nСводка (%llu пакетов всего):\n",
                 static_cast<unsigned long long>(pipe.total_packets()));
     std::printf("%-6s %-10s %-8s %-8s %-10s\n",
                 "node", "recv", "lost", "loss%", "dups");
     for (const auto& [id, st] : pipe.nodes()) {
+        // Доля потери с той же точностью, что в консоли, — чтобы файл
+        // и экран не расходились даже в округлении.
+        char loss_buf[32];
+        std::snprintf(loss_buf, sizeof(loss_buf), "%.2f", st.loss_pct());
+
         std::printf("%-6u %-10llu %-8llu %-8.2f %-10llu\n",
                     st.node_id,
                     static_cast<unsigned long long>(st.received),
                     static_cast<unsigned long long>(st.lost()),
                     st.loss_pct(),
                     static_cast<unsigned long long>(st.duplicates));
+
+        // CSV: одна строка на узел, значения из тех же полей, что выше.
+        if (csv.is_open()) {
+            csv.row({run_id, finished_at, std::to_string(st.node_id),
+                     std::to_string(st.received),
+                     std::to_string(st.lost()),
+                     loss_buf,
+                     std::to_string(st.duplicates),
+                     std::to_string(frame_err)});
+        }
     }
     if (frame_err != 0) {
         std::printf("ошибок кадрирования SLIP: %llu (артефакты линии, не потери канала)\n",
                     static_cast<unsigned long long>(frame_err));
     }
+
+    csv.close();
     return 0;
 }
