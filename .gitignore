@@ -18,3 +18,4 @@ CMakeUserPresets.json
 # прочее
 *.zip
 results.csv
+*.bat
