@@ -26,6 +26,10 @@ bool UdpReceiver::open(std::uint16_t port) {
         fd_ = INVALID_SOCKET;
         return false;
     }
+    // Неблокирующий режим: recv без данных возвращает ошибку, а не засыпает.
+    // Без этого drain-цикл в main() зависает на втором recv.
+    u_long mode = 1;
+    ::ioctlsocket(fd_, FIONBIO, &mode);
     return true;
 }
 

@@ -4,19 +4,28 @@
 #include "tmc/udp_receiver.h"
 
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 
 #include <atomic>
-#include <csignal>
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
 namespace {
 std::atomic<bool> g_stop{false};
-void on_sigint(int) {
-    g_stop.store(true);
+
+// Ctrl+C через SetConsoleCtrlHandler, а не std::signal: на Windows это
+// канонический способ, работает и в обычной консоли, и в терминалах IDE,
+// и не зависит от капризов CRT. Первый Ctrl+C только ставит флаг — сводка
+// печатается в main(). Повторный Ctrl+C убьёт процесс без сводки.
+BOOL WINAPI on_console_ctrl(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
+        g_stop.store(true);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 // Общая точка обработки валидного пакета: в pipeline попадают данные обоих
@@ -49,8 +58,8 @@ int main(int argc, char** argv) {
 
     UdpReceiver rx;
     if (!rx.open(opts.port)) {
-        std::fprintf(stderr, "tmc: не удалось открыть UDP-порт %u (WSA error %d)\n", opts.port,
-                     ::WSAGetLastError());
+        std::fprintf(stderr, "tmc: не удалось открыть UDP-порт %u (WSA error %d)\n",
+                     opts.port, ::WSAGetLastError());
         ::WSACleanup();
         return 2;
     }
@@ -67,16 +76,30 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::signal(SIGINT, on_sigint);
+    if (!::SetConsoleCtrlHandler(on_console_ctrl, TRUE)) {
+        std::fprintf(stderr, "tmc: SetConsoleCtrlHandler failed (%d)\n",
+                     ::GetLastError());
+        ser.close();
+        rx.close();
+        ::WSACleanup();
+        return 2;
+    }
 
     Pipeline pipe;
     std::vector<std::uint8_t> buf(65536);
     if (ser.is_open()) {
-        std::fprintf(stderr, "tmc: слушаю UDP %u + %s @ %u (Ctrl+C — остановить)\n", opts.port,
-                     opts.serial_port.c_str(), opts.serial_baud);
+        std::fprintf(stderr, "tmc: слушаю UDP %u + %s @ %u (Ctrl+C — остановить)\n",
+                     opts.port, opts.serial_port.c_str(), opts.serial_baud);
     } else {
         std::fprintf(stderr, "tmc: слушаю UDP-порт %u (Ctrl+C — остановить)\n", opts.port);
     }
+    if (opts.duration_sec > 0)
+        std::fprintf(stderr, "tmc: окно измерения %d с — сводка напечатается автоматически\n",
+                     opts.duration_sec);
+
+    // Дедлайн окна измерения: 0 = работать до Ctrl+C.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(opts.duration_sec);
 
     while (!g_stop.load()) {
         // При активном serial таймаут опроса короче: за 500 мс на 115200 бод
@@ -104,21 +127,32 @@ int main(int argc, char** argv) {
                 handle_packet(pipe, buf.data(), static_cast<std::size_t>(n));
             }
         }
+
+        // Окно измерения истекло — выходим и печатаем сводку сами.
+        if (opts.duration_sec > 0 &&
+            std::chrono::steady_clock::now() >= deadline)
+            break;
     }
 
     ser.close();
     rx.close();
     ::WSACleanup();
 
+    if (opts.duration_sec > 0 && !g_stop.load())
+        std::fprintf(stderr, "tmc: окно измерения (%d с) истекло\n", opts.duration_sec);
+
     const std::uint64_t frame_err = ser.framing_errors();
 
     std::printf("\nСводка (%llu пакетов всего):\n",
                 static_cast<unsigned long long>(pipe.total_packets()));
-    std::printf("%-6s %-10s %-8s %-8s %-10s\n", "node", "recv", "lost", "loss%", "dups");
+    std::printf("%-6s %-10s %-8s %-8s %-10s\n",
+                "node", "recv", "lost", "loss%", "dups");
     for (const auto& [id, st] : pipe.nodes()) {
-        std::printf("%-6u %-10llu %-8llu %-8.2f %-10llu\n", st.node_id,
+        std::printf("%-6u %-10llu %-8llu %-8.2f %-10llu\n",
+                    st.node_id,
                     static_cast<unsigned long long>(st.received),
-                    static_cast<unsigned long long>(st.lost()), st.loss_pct(),
+                    static_cast<unsigned long long>(st.lost()),
+                    st.loss_pct(),
                     static_cast<unsigned long long>(st.duplicates));
     }
     if (frame_err != 0) {
