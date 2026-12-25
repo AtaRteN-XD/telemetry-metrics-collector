@@ -5,10 +5,19 @@
 
 namespace tmc {
 
-// Статистика по одному узлу. Учёт потерь — по sequence number:
+// Канал приёма. Ключ статистики — пара (канал, узел): один и тот же узел
+// может слать и по UDP, и по serial, и смешивать их счётчики нельзя.
+enum class Channel : std::uint8_t { Udp = 0, Serial = 1 };
+
+inline const char* channel_name(Channel ch) {
+    return ch == Channel::Udp ? "udp" : "serial";
+}
+
+// Статистика по одному узлу одного канала. Учёт потерь — по sequence number:
 // монотонный next_expected переживает дубли и перезапуск отправителя,
 // не раздувая счётчик потерь.
 struct NodeStats {
+    Channel channel = Channel::Udp;
     std::uint16_t node_id = 0;
     std::uint64_t received = 0;     // все валидные пакеты, включая дубли
     std::uint64_t lost_ = 0;
@@ -28,12 +37,16 @@ struct NodeStats {
 
 class Pipeline {
 public:
-    void process(const Packet& pkt);
-    const std::unordered_map<std::uint16_t, NodeStats>& nodes() const { return nodes_; }
+    void process(const Packet& pkt, Channel ch);
+    const std::unordered_map<std::uint32_t, NodeStats>& nodes() const { return nodes_; }
     std::uint64_t total_packets() const { return total_; }
 
 private:
-    std::unordered_map<std::uint16_t, NodeStats> nodes_;
+    // Ключ = (канал << 16) | node_id — плоский uint32, без собственного хеша.
+    static std::uint32_t key(Channel ch, std::uint16_t node_id) {
+        return (static_cast<std::uint32_t>(ch) << 16) | node_id;
+    }
+    std::unordered_map<std::uint32_t, NodeStats> nodes_;
     std::uint64_t total_ = 0;
 };
 

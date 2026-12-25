@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -32,14 +33,16 @@ BOOL WINAPI on_console_ctrl(DWORD type) {
     return FALSE;
 }
 
-// Общая точка обработки валидного пакета: в pipeline попадают данные обоих
-// каналов — serial (телеметрия) и UDP (логи синхронизации). Формат пакета
-// фиксирован в docs/protocol.md; расширять его нужно только в packet.h.
-void handle_packet(tmc::Pipeline& pipe, const std::uint8_t* data, std::size_t len) {
+// Общая точка обработки валидного пакета. Канал передаётся явно: статистика
+// ведётся отдельно для UDP и serial, смешивать их счётчики нельзя.
+// Формат пакета фиксирован в docs/protocol.md; расширять его нужно только
+// в packet.h.
+void handle_packet(tmc::Pipeline& pipe, tmc::Channel ch,
+                   const std::uint8_t* data, std::size_t len) {
     tmc::Packet pkt;
     if (!tmc::parse_packet(data, len, pkt))
         return;
-    pipe.process(pkt);
+    pipe.process(pkt, ch);
 }
 
 // Момент завершения прогона для CSV и консоли — из одних и тех же часов.
@@ -82,7 +85,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "tmc: не удалось открыть %s\n", path.c_str());
             return 2;
         }
-        csv.header({"run_id", "finished_at", "node_id",
+        csv.header({"run_id", "finished_at", "channel", "node_id",
                     "recv", "lost", "loss_pct", "dups", "slip_frame_err"});
     }
 
@@ -154,7 +157,7 @@ int main(int argc, char** argv) {
                 const int n = rx.recv(buf.data(), buf.size());
                 if (n <= 0)
                     break;
-                handle_packet(pipe, buf.data(), static_cast<std::size_t>(n));
+                handle_packet(pipe, Channel::Udp, buf.data(), static_cast<std::size_t>(n));
             }
         }
 
@@ -164,7 +167,7 @@ int main(int argc, char** argv) {
                 const int n = ser.recv(buf.data(), buf.size());
                 if (n <= 0)
                     break;
-                handle_packet(pipe, buf.data(), static_cast<std::size_t>(n));
+                handle_packet(pipe, Channel::Serial, buf.data(), static_cast<std::size_t>(n));
             }
         }
 
@@ -184,31 +187,57 @@ int main(int argc, char** argv) {
     const std::uint64_t frame_err = ser.framing_errors();
     const std::string finished_at = now_iso();
 
+    // Стабильный порядок вывода: udp перед serial, узлы по возрастанию id —
+    // иначе unordered_map каждый раз даст строки в новом порядке.
+    std::vector<const NodeStats*> rows;
+    rows.reserve(pipe.nodes().size());
+    for (const auto& [k, st] : pipe.nodes())
+        rows.push_back(&st);
+    std::sort(rows.begin(), rows.end(), [](const NodeStats* a, const NodeStats* b) {
+        if (a->channel != b->channel)
+            return static_cast<int>(a->channel) < static_cast<int>(b->channel);
+        return a->node_id < b->node_id;
+    });
+
     std::printf("\nСводка (%llu пакетов всего):\n",
                 static_cast<unsigned long long>(pipe.total_packets()));
-    std::printf("%-6s %-10s %-8s %-8s %-10s\n",
-                "node", "recv", "lost", "loss%", "dups");
-    for (const auto& [id, st] : pipe.nodes()) {
-        // Доля потери с той же точностью, что в консоли, — чтобы файл
-        // и экран не расходились даже в округлении.
-        char loss_buf[32];
-        std::snprintf(loss_buf, sizeof(loss_buf), "%.2f", st.loss_pct());
+    for (Channel ch : {Channel::Udp, Channel::Serial}) {
+        // Секция канала печатается, только если по нему что-то приходило:
+        // пустые блоки в сводке и CSV только шумят.
+        const bool any = std::any_of(rows.begin(), rows.end(),
+            [ch](const NodeStats* s) { return s->channel == ch; });
+        if (!any)
+            continue;
 
-        std::printf("%-6u %-10llu %-8llu %-8.2f %-10llu\n",
-                    st.node_id,
-                    static_cast<unsigned long long>(st.received),
-                    static_cast<unsigned long long>(st.lost()),
-                    st.loss_pct(),
-                    static_cast<unsigned long long>(st.duplicates));
+        std::printf("== %s ==\n", channel_name(ch));
+        std::printf("%-6s %-10s %-8s %-8s %-10s\n",
+                    "node", "recv", "lost", "loss%", "dups");
+        for (const NodeStats* st : rows) {
+            if (st->channel != ch)
+                continue;
+            // Доля потерь с той же точностью, что в консоли, — чтобы файл
+            // и экран не расходились даже в округлении.
+            char loss_buf[32];
+            std::snprintf(loss_buf, sizeof(loss_buf), "%.2f", st->loss_pct());
 
-        // CSV: одна строка на узел, значения из тех же полей, что выше.
-        if (csv.is_open()) {
-            csv.row({run_id, finished_at, std::to_string(st.node_id),
-                     std::to_string(st.received),
-                     std::to_string(st.lost()),
-                     loss_buf,
-                     std::to_string(st.duplicates),
-                     std::to_string(frame_err)});
+            std::printf("%-6u %-10llu %-8llu %-8.2f %-10llu\n",
+                        st->node_id,
+                        static_cast<unsigned long long>(st->received),
+                        static_cast<unsigned long long>(st->lost()),
+                        st->loss_pct(),
+                        static_cast<unsigned long long>(st->duplicates));
+
+            // CSV: одна строка на пару (канал, узел). slip_frame_err —
+            // счётчик serial-канала, для строк UDP он всегда 0.
+            if (csv.is_open()) {
+                csv.row({run_id, finished_at, channel_name(ch),
+                         std::to_string(st->node_id),
+                         std::to_string(st->received),
+                         std::to_string(st->lost()),
+                         loss_buf,
+                         std::to_string(st->duplicates),
+                         std::to_string(ch == Channel::Serial ? frame_err : 0)});
+            }
         }
     }
     if (frame_err != 0) {

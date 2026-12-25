@@ -2,9 +2,10 @@
 
 namespace tmc {
 
-void Pipeline::process(const Packet& pkt) {
+void Pipeline::process(const Packet& pkt, Channel ch) {
     ++total_;
-    auto& st = nodes_[pkt.node_id];
+    auto& st = nodes_[key(ch, pkt.node_id)];
+    st.channel = ch;
     st.node_id = pkt.node_id;
     st.bytes += kHeaderSize + pkt.payload.size();
 

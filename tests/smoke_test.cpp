@@ -93,8 +93,8 @@ int main() {
         Pipeline pipe;
         for (std::uint32_t seq = 0; seq < 20; ++seq) {
             if (seq == 5 || seq == 9) continue;
-            pipe.process(make_pkt(7, seq));
-            if (seq == 13) pipe.process(make_pkt(7, seq)); // дубль
+            pipe.process(make_pkt(7, seq), tmc::Channel::Udp);
+            if (seq == 13) pipe.process(make_pkt(7, seq), tmc::Channel::Udp); // дубль
         }
         const auto& st = pipe.nodes().at(7);
         CHECK(st.received == 19, "потери: received=19 (18 уникальных + 1 дубль)");
@@ -107,9 +107,9 @@ int main() {
     // 8. Перезапуск отправителя: seq сбросился — потери не раздулись
     {
         Pipeline pipe;
-        pipe.process(make_pkt(3, 100));
-        pipe.process(make_pkt(3, 101));
-        pipe.process(make_pkt(3, 0)); // отправитель перезапустился
+        pipe.process(make_pkt(3, 100), tmc::Channel::Udp);
+        pipe.process(make_pkt(3, 101), tmc::Channel::Udp);
+        pipe.process(make_pkt(3, 0), tmc::Channel::Udp); // отправитель перезапустился
         const auto& st = pipe.nodes().at(3);
         CHECK(st.lost() == 0, "перезапуск: потерь не насчитано");
         CHECK(st.duplicates >= 1, "перезапуск: сброс отмечен как дубль/сброс");
@@ -118,9 +118,9 @@ int main() {
     // 9. Граница переполнения seq
     {
         Pipeline pipe;
-        pipe.process(make_pkt(4, 0xFFFFFFFEu));
-        pipe.process(make_pkt(4, 0xFFFFFFFFu));
-        pipe.process(make_pkt(4, 0)); // после wrap
+        pipe.process(make_pkt(4, 0xFFFFFFFEu), tmc::Channel::Udp);
+        pipe.process(make_pkt(4, 0xFFFFFFFFu), tmc::Channel::Udp);
+        pipe.process(make_pkt(4, 0), tmc::Channel::Udp); // после wrap
         const auto& st = pipe.nodes().at(4);
         CHECK(st.lost() == 0, "wrap seq: без ложных потерь");
     }
@@ -128,9 +128,9 @@ int main() {
     // 10. Два узла не мешают друг другу
     {
         Pipeline pipe;
-        pipe.process(make_pkt(1, 0));
-        pipe.process(make_pkt(2, 0));
-        pipe.process(make_pkt(1, 2)); // пропущен seq=1 у узла 1
+        pipe.process(make_pkt(1, 0), tmc::Channel::Udp);
+        pipe.process(make_pkt(2, 0), tmc::Channel::Udp);
+        pipe.process(make_pkt(1, 2), tmc::Channel::Udp); // пропущен seq=1 у узла 1
         CHECK(pipe.nodes().at(2).lost() == 0, "два узла: у узла 2 потерь нет");
         CHECK(pipe.nodes().at(1).lost() == 1, "два узла: у узла 1 lost=1");
     }
